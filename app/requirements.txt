@@ -1,0 +1,8 @@
+flask
+flask-cors
+pymongo[srv]
+certifi
+numpy
+requests
+python-dotenv
+gunicorn

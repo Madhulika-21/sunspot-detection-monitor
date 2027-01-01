@@ -1,0 +1,38 @@
+# Private configuration
+.env
+.env.*
+!.env.example
+!.env.*.example
+# Generated dependencies and bytecode
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+web/dist/
+# Existing research file exclusions
+data/images/
+data/sample_sheet.png
+data/silso/sample_sheet.png
+data/labels/masks/
+data/test_set/images/
+data/labels/roboflow/
+data/yolo_dataset/
+data/sunspot_dataset.zip
+# Private database exports
+db-backup/
+*.archive.gz
+
+# Handover exclusions
+**/.env
+**/.env.*
+!**/.env.example
+node_modules/
+__pycache__/
+.venv/
+dist/
+data/
+*.pt
+*.zip
+*.archive.gz
+*.partial
