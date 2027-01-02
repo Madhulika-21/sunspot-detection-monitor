@@ -1,5 +1,5 @@
-"""Daily OpenCV job. Run from the project root, after the observation time."""
-import base64
+"""Standardized daily OpenCV job with date-specific recovery and verified source time."""
+import argparse
 import datetime as dt
 import json
 import math
@@ -7,30 +7,43 @@ import os
 import pathlib
 
 import certifi
-import cv2
 import numpy as np
 import pandas as pd
 import requests
 from dotenv import load_dotenv
 from pymongo import MongoClient
 
-from get_images import fetch
-from threshold import find_spots, count_groups
+from get_images import closest_image, screenshot, utc_stamp
+from live import process_image
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
-def run(now=None):
+def run(now=None, target_date=None, expect_db=None):
     load_dotenv(ROOT / ".env")
+    db_name = os.environ["MONGODB_DB"]
+    if expect_db is not None and db_name != expect_db:
+        raise RuntimeError("Database name does not match --expect-db. Nothing was written.")
     db = MongoClient(os.environ["MONGODB_URI"], tlsCAFile=certifi.where(),
-                 serverSelectionTimeoutMS=20000)[os.environ["MONGODB_DB"]]
+                     serverSelectionTimeoutMS=20000)[db_name]
     cal = json.loads((ROOT / "models/calibration.json").read_text())
     rm = json.loads((ROOT / "models/risk_model.json").read_text())
     now = now or dt.datetime.now(dt.timezone.utc)
-    today = now.date().isoformat()
+    now = pd.Timestamp(now)
+    if now.tzinfo is None:
+        raise ValueError("Use a timezone-aware current time")
+    now = now.tz_convert("UTC")
+    target = dt.date.fromisoformat(target_date) if target_date else now.date()
+    today = target.isoformat()
     t_img = pd.Timestamp(f"{today}T{rm['image_hour_utc']:02d}:00:00Z")
-    if pd.Timestamp(now) < t_img:
+    if now < t_img:
         raise RuntimeError("Wait until after the model's configured UTC observation time.")
+    print("Database:", db_name, "| Target daily observation:", t_img.isoformat())
+    previous_today = db.daily.find_one({"date": today, "status": "ok"})
+    existing_image = db.images.find_one({"_id": today, "date": today}, {"jpg": 1})
+    if previous_today and previous_today.get("risk") in ("low", "medium", "high") and existing_image and existing_image.get("jpg"):
+        print("Daily observation and matching date image already stored. No change:", today)
+        return
 
     # Preserve the previous legacy image before anything can replace it.
     # Only copy it if its date corresponds to a successful daily result.
@@ -43,30 +56,30 @@ def run(now=None):
                              {"$setOnInsert": {"date": date, "jpg": old["jpg"]}},
                              upsert=True)
 
-    previous_today = db.daily.find_one({"date": today, "status": "ok"})
-
-    # 1. Today's image and OpenCV detection. Keep the existing detector and calibration.
+    # 1. Verify the actual HMI source selected for the nominal observation time.
+    # A conservative 30-minute tolerance avoids silently using a different period.
     try:
-        img = fetch(today)
-        if img is None:
-            raise RuntimeError("image download failed")
-        r = find_spots(img)
-        g = count_groups(r["mask"])
-        row = {"date": today, "status": "ok", "model": cal["model"],
-               "spots": r["count"], "groups": g,
-               "area_frac": r["area_px"] / r["disk_area_px"],
-               "est_sn": r["count"] + 10 * g,
-               "sn_calibrated": cal["w_spots"] * r["count"] + cal["w_groups"] * g + cal["intercept"]}
-        vis = cv2.imread(str(img))
-        if vis is None:
-            raise RuntimeError("downloaded image cannot be opened")
-        for x, y, w, h in r["boxes"]:
-            cv2.rectangle(vis, (x - 6, y - 6), (x + w + 6, y + h + 6), (0, 200, 255), 3)
-        vis = cv2.resize(vis, (512, 512), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 82])
-        if not ok:
-            raise RuntimeError("JPEG encoding failed")
-        jpg = base64.b64encode(buf.tobytes()).decode("ascii")
+        source = closest_image(t_img.to_pydatetime())
+        actual = pd.Timestamp(source["date"])
+        if actual > now or actual.date() != target or abs(actual - t_img) > pd.Timedelta(minutes=30):
+            print("Nearest source:", source["date"], "| Expected:", t_img.isoformat())
+            raise ValueError("No suitable HMI image within 30 minutes of the daily target")
+        png = screenshot(source["date"])
+        if closest_image(source["date"]) != source:
+            raise RuntimeError("HMI source selection changed during download")
+        r = process_image(png)
+        jpg = r["jpg"]
+        row = {
+            "date": today, "status": "ok", "model": cal["model"],
+            "spots": r["spots"], "groups": r["groups"], "area_frac": r["area_frac"],
+            "est_sn": r["spots"] + 10 * r["groups"],
+            "sn_calibrated": cal["w_spots"] * r["spots"] + cal["w_groups"] * r["groups"] + cal["intercept"],
+            "nominal_observed_at": utc_stamp(t_img.to_pydatetime()),
+            "source_observed_at": source["date"],
+            "source_image_id": source["id"],
+            "processed_at": utc_stamp(dt.datetime.now(dt.timezone.utc)),
+        }
+        print("Selected HMI source time:", source["date"])
     except Exception as e:
         # A failed rerun must not destroy an already-valid observation.
         if previous_today is None:
@@ -119,7 +132,10 @@ def run(now=None):
                 t = pd.to_datetime(f["begin_time"], utc=True)
                 if t_img - pd.Timedelta(hours=24) <= t < t_img:
                     mx_prev24 += 1
-        flares_ok = True
+        # The rolling seven-day feed cannot establish a complete earlier 24-hour window.
+        flares_ok = (t_img - pd.Timedelta(hours=24) >= now - pd.Timedelta(days=7))
+        if not flares_ok:
+            print("Target is outside the rolling seven-day flare feed; activity level unavailable.")
     except Exception as e:
         print("Flares not read:", type(e).__name__)
 
@@ -127,7 +143,7 @@ def run(now=None):
     risk_ok = False
     if flares_ok:
         try:
-            prev = db.daily.find_one({"date": (now.date() - dt.timedelta(days=2)).isoformat(),
+            prev = db.daily.find_one({"date": (target - dt.timedelta(days=2)).isoformat(),
                                       "status": "ok"})
             area_change = row["area_frac"] - prev["area_frac"] if prev and "area_frac" in prev else 0.0
             x = {"area_frac": row["area_frac"], "groups": row["groups"], "spots": row["spots"],
@@ -151,10 +167,19 @@ def run(now=None):
 
     # 5. Store a separate image for the date and the matching daily observation.
     # Replacing, rather than partial $set, removes stale fields from older failed attempts.
-    db.images.replace_one({"_id": today}, {"_id": today, "date": today, "jpg": jpg}, upsert=True)
+    image_record = {
+        "_id": today, "date": today, "jpg": jpg,
+        "source_observed_at": row["source_observed_at"],
+        "source_image_id": row["source_image_id"],
+    }
+    db.images.replace_one({"_id": today}, image_record, upsert=True)
     db.daily.replace_one({"date": today}, row, upsert=True)
-    # Keep legacy clients working, while the new API reads by date.
-    db.latest.replace_one({"_id": "latest"}, {"_id": "latest", "date": today, "jpg": jpg}, upsert=True)
+    # Backfilling an earlier date must never change the latest pointer to an older image.
+    db.latest.update_one({"_id": "latest"}, {"$setOnInsert": {"_id": "latest"}}, upsert=True)
+    db.latest.replace_one(
+        {"_id": "latest", "$or": [{"date": {"$exists": False}}, {"date": {"$lte": today}}]},
+        {**image_record, "_id": "latest"},
+    )
     print(row)
     if not risk_ok:
         # Image/count are valid; do not invent a LOW result when the flare feed is absent.
@@ -162,4 +187,8 @@ def run(now=None):
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description="Collect or recover a fixed-time daily observation.")
+    parser.add_argument("--date", help="UTC observation date in YYYY-MM-DD (default: current UTC date)")
+    parser.add_argument("--expect-db", help="Refuse to run unless MONGODB_DB matches this value")
+    args = parser.parse_args()
+    run(target_date=args.date, expect_db=args.expect_db)

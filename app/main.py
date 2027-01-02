@@ -25,6 +25,7 @@ CORS(app, resources={r"/api/*": {"origins": origins}})
 db = MongoClient(os.environ["MONGODB_URI"], tlsCAFile=certifi.where(),
                  serverSelectionTimeoutMS=20000)[os.environ["MONGODB_DB"]]
 
+
 def clean(d):
     return {k: v for k, v in d.items() if k != "_id"}
 
@@ -37,7 +38,26 @@ def database_unavailable(_error):
 
 @app.get("/")
 def home():
-    return "Sunspot API is running. Try /api/today, /api/history, /api/validation, /api/flares, /api/image or /api/xray?range=1d"
+    return "Sunspot API is running. Try /api/live, /api/today, /api/history, /api/validation, /api/flares, /api/image or /api/xray?range=1d"
+
+
+@app.get("/api/live")
+def live():
+    """Read one atomic snapshot. Live data never falls back to a daily image."""
+    d = db.live_latest.find_one({"_id": "latest"}) or {}
+    observation = None
+    if d.get("observed_at") and d.get("jpg"):
+        fields = ("observed_at", "processed_at", "source_image_id", "source",
+                  "spots", "groups", "area_frac", "jpg")
+        observation = {key: d.get(key) for key in fields}
+    response = jsonify({
+        "observation": observation,
+        "last_check_at": d.get("last_check_at"),
+        "last_check_status": d.get("last_check_status"),
+        "server_time": dt.datetime.now(dt.timezone.utc).isoformat(),
+    })
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.get("/api/today")
@@ -70,6 +90,38 @@ def history():
     return jsonify(rows)
 
 
+@app.get("/api/archive")
+def archive():
+    """Return daily metadata and whether a matching processed picture exists."""
+    rows = [clean(r) for r in db.daily.find({"status": "ok"},
+                        sort=[("date", -1)], limit=366)]
+    dates = [r["date"] for r in rows]
+    image_records = {r["date"]: r for r in db.images.find(
+        {"date": {"$in": dates}, "jpg": {"$exists": True, "$nin": ["", None]}},
+        {"date": 1, "recovery": 1}) if r.get("_id") == r.get("date")}
+    image_dates = set(image_records)
+    legacy = db.latest.find_one({"_id": "latest", "date": {"$in": dates},
+                                 "jpg": {"$exists": True, "$nin": ["", None]}}, {"date": 1})
+    if legacy and legacy.get("date"):
+        image_dates.add(legacy["date"])
+    alternates = {r["date"]: clean(r) for r in db.archive_reprocessed.find(
+        {"date": {"$in": dates}, "jpg": {"$exists": True, "$nin": ["", None]}},
+        {"date": 1, "spots": 1, "groups": 1, "area_frac": 1,
+         "source_observed_at": 1, "source_image_id": 1, "processed_at": 1, "method": 1})
+        if r.get("_id") == r.get("date")}
+    eisn = {r["date"]: r.get("eisn") for r in db.eisn.find({"date": {"$in": dates}})}
+    for row in rows:
+        row["has_image"] = row["date"] in image_dates
+        if not row["has_image"] and row["date"] in alternates:
+            row["reprocessed_observation"] = alternates[row["date"]]
+        recovery = image_records.get(row["date"], {}).get("recovery")
+        if recovery:
+            row["image_recovery"] = recovery
+        if row["date"] in eisn:
+            row["eisn"] = eisn[row["date"]]
+    return jsonify(rows)
+
+
 @app.get("/api/validation")
 def validation():
     rows = [clean(r) for r in db.validation.find(sort=[("date", 1)])]
@@ -90,6 +142,39 @@ def validation():
 def flares():
     return jsonify([clean(f) for f in
                     db.flares.find(sort=[("begin_time", -1)], limit=40)])
+
+
+_flare_cache = {"checked": 0, "data": None}
+
+
+@app.get("/api/flares/recent")
+def recent_flares():
+    """Independent NOAA feed. Read-only; database history is a fallback."""
+    if _flare_cache["data"] is not None and time.time() - _flare_cache["checked"] < 300:
+        return jsonify(_flare_cache["data"])
+    checked_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        result = requests.get("https://services.swpc.noaa.gov/json/goes/primary/xray-flares-7-day.json",
+                              timeout=15)
+        result.raise_for_status()
+        raw = result.json()
+        if not isinstance(raw, list):
+            raise ValueError("invalid NOAA response")
+        records = {}
+        for f in raw:
+            if not isinstance(f, dict) or not f.get("begin_time"):
+                raise ValueError("invalid flare event")
+            records[f["begin_time"]] = {"begin_time": f["begin_time"], "max_class": f.get("max_class")}
+        rows = [records[key] for key in sorted(records, reverse=True)[:40]]
+        data = {"rows": rows, "status": "ok", "checked_at": checked_at}
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        previous = _flare_cache["data"]
+        rows = previous["rows"] if previous else [
+            {"begin_time": f.get("begin_time"), "max_class": f.get("max_class")}
+            for f in db.flares.find(sort=[("begin_time", -1)], limit=40)]
+        data = {"rows": rows, "status": "fallback", "checked_at": checked_at}
+    _flare_cache.update({"checked": time.time(), "data": data})
+    return jsonify(data)
 
 
 @app.get("/api/image")
@@ -129,6 +214,29 @@ def image():
     return response
 
 
+@app.get("/api/archive/reprocessed-image")
+def reprocessed_image():
+    """Only return the alternate image, never masquerade as original daily data."""
+    date = request.args.get("d", "")
+    try:
+        if dt.date.fromisoformat(date).isoformat() != date:
+            raise ValueError
+    except ValueError:
+        return jsonify({"error": "d must be a date in YYYY-MM-DD format"}), 400
+    d = db.archive_reprocessed.find_one({"_id": date, "date": date})
+    if not d or not d.get("jpg"):
+        return jsonify({"error": "reprocessed image unavailable"}), 404
+    try:
+        jpg = base64.b64decode(d["jpg"], validate=True)
+        if not jpg:
+            raise ValueError
+    except (ValueError, TypeError, binascii.Error):
+        return jsonify({"error": "stored reprocessed image is unavailable"}), 404
+    response = Response(jpg, mimetype="image/jpeg")
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 XRAY_FILES = {"today": "xrays-1-day.json", "1d": "xrays-1-day.json",
               "3d": "xrays-3-day.json", "7d": "xrays-7-day.json"}
 _xray_cache = {}
@@ -146,7 +254,7 @@ def xray():
     else:
         try:
             result = requests.get("https://services.swpc.noaa.gov/json/goes/primary/" +
-                                  name, timeout=60)
+                                  name, timeout=15)
             result.raise_for_status()
             raw = result.json()
             if not isinstance(raw, list):
@@ -157,16 +265,24 @@ def xray():
                     continue
                 f = r.get("flux")
                 if isinstance(f, (float, int)) and math.isfinite(f) and f > 0 and r.get("time_tag"):
-                    seen[r["time_tag"]] = f
+                    t = dt.datetime.fromisoformat(str(r["time_tag"]).replace("Z", "+00:00"))
+                    if t.tzinfo is None:
+                        t = t.replace(tzinfo=dt.timezone.utc)
+                    seen[t.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")] = f
             rows = [{"t": t, "flux": seen[t]} for t in sorted(seen)]
             _xray_cache[name] = (time.time(), rows)
         except (requests.RequestException, ValueError, TypeError, KeyError):
             return jsonify({"error": "NOAA X-ray data temporarily unavailable"}), 502
     if rng == "today":
-        start = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime())
-        rows = [r for r in rows if r["t"] >= start]
-    step = max(1, len(rows) // 700)
-    return jsonify(rows[::step])
+        ist = dt.timezone(dt.timedelta(hours=5, minutes=30))
+        start = dt.datetime.now(ist).replace(hour=0, minute=0, second=0, microsecond=0)
+        rows = [r for r in rows if dt.datetime.fromisoformat(
+            r["t"].replace("Z", "+00:00")) >= start]
+    step = max(1, math.ceil(len(rows) / 700))
+    sampled = rows[::step]
+    if rows and sampled[-1] != rows[-1]:
+        sampled.append(rows[-1])
+    return jsonify(sampled)
 
 
 if __name__ == "__main__":

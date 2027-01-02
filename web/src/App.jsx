@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { LineChart, Line, XAxis, YAxis, Tooltip, Legend, ResponsiveContainer, CartesianGrid, ReferenceArea, AreaChart, Area } from "recharts";
 import { createPortal } from "react-dom";
 import "./App.css";
+import "./LiveObservation.css";
 
 const API = import.meta.env.VITE_API_URL || "http://127.0.0.1:5000";
 
@@ -102,9 +103,11 @@ function usePage() {
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
   }, []);
-  const page = PAGES.some((p) => p.id === raw) ? raw : "home";
+  const [route, query] = raw.split("?");
+  const page = PAGES.some((p) => p.id === route) ? route : "home";
+  const mode = new URLSearchParams(query || "").get("mode");
   const go = (id) => { window.location.hash = "#/" + id; window.scrollTo(0, 0); };
-  return [page, go];
+  return [page, go, mode];
 }
 
 function Water({ children, onClick, active = false, color, className = "" }) {
@@ -205,7 +208,7 @@ function RiskScale({ level }) {
   </div>;
 }
 
-function ObservationViewer({ src, date }) {
+function ObservationViewer({ src, date, timestamp }) {
   const [zoom, setZoom] = useState(1);
   const [expanded, setExpanded] = useState(false);
   useEffect(() => { setZoom(1); setExpanded(false); }, [src]);
@@ -217,14 +220,14 @@ function ObservationViewer({ src, date }) {
   }, [expanded]);
   return <>
     <div className="observation-image">
-      <SunImage key={src} src={src} alt={date ? "Detected sunspots on " + date : "Solar observation"} className="observation-photo" style={{transform: `scale(${zoom})`}}/>
+      <SunImage key={src} src={src} alt={timestamp ? "Detected sunspots, HMI source time " + timestamp : date ? "Detected sunspots on " + date : "Solar observation"} className="observation-photo" style={{transform: `scale(${zoom})`}}/>
       {src && <div className="viewer-controls" aria-label="Image tools">
         <button type="button" aria-label="Zoom in" title="Zoom in" disabled={zoom >= 2.5} onClick={() => setZoom(z => Math.min(2.5, z + .25))}><Icon name="plus" size={18}/></button>
         <button type="button" aria-label="Zoom out" title="Zoom out" disabled={zoom <= 1} onClick={() => setZoom(z => Math.max(1, z - .25))}><Icon name="minus" size={18}/></button>
         <button type="button" aria-label="Reset zoom" title="Reset zoom" onClick={() => setZoom(1)}><Icon name="reset" size={17}/></button>
         <button type="button" aria-label="Enlarge image" title="Enlarge image" onClick={() => setExpanded(true)}><Icon name="expand" size={17}/></button>
       </div>}
-      <span className="image-caption"><Icon name="about" size={14}/> NASA SDO/HMI · {date ? fmtDate(date) : "No observation"}</span>
+      <span className="image-caption"><Icon name="about" size={14}/> NASA SDO/HMI · {timestamp ? fullLiveTime(timestamp) : date ? fmtDate(date) : "No observation"}</span>
     </div>
     {expanded && createPortal(<div className="image-overlay" role="dialog" aria-modal="true" aria-label="Enlarged observation" onClick={() => setExpanded(false)}>
       <button type="button" autoFocus className="close-preview" aria-label="Close preview" onClick={() => setExpanded(false)}><Icon name="close" size={26}/></button>
@@ -233,8 +236,81 @@ function ObservationViewer({ src, date }) {
   </>;
 }
 
-function HomePage({ today, hist, manifest, go, error, dataLoading }) {
-  const [selection, setSelection] = useState("latest");
+// The live endpoint is a read-only snapshot: never run the detector from browser requests.
+const liveTime = (value) => {
+  if (!value || !Number.isFinite(Date.parse(value))) return "Not available";
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata", day: "2-digit", month: "short",
+    hour: "2-digit", minute: "2-digit", hour12: false,
+  }).format(new Date(value)) + " IST";
+};
+const fullLiveTime = value => value && Number.isFinite(Date.parse(value)) ? new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Asia/Kolkata", day: "numeric", month: "short", year: "numeric",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
+}).format(new Date(value)) + " IST" : "Not available";
+const imageForLive = observation => observation?.jpg ? `data:image/jpeg;base64,${observation.jpg}` : null;
+const areaText = observation => Number.isFinite(observation?.area_frac) ? (100 * observation.area_frac).toFixed(3) + "%" : "—";
+function liveAge(value, now) {
+  if (!value || !Number.isFinite(Date.parse(value))) return null;
+  return Math.max(0, Math.floor((now - Date.parse(value)) / 60000));
+}
+
+function useLiveObservation() {
+  const [snapshot, setSnapshot] = useState(null);
+  const [pending, setPending] = useState(true);
+  const [problem, setProblem] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    let active = true;
+    let controller = null;
+    let busy = false;
+    const reload = async () => {
+      if (busy) return;
+      busy = true;
+      controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 18000);
+      setPending(true);
+      try {
+        const r = await fetch(`${API}/api/live`, { cache: "no-store", signal: controller.signal });
+        if (!r.ok) throw new Error("live");
+        const data = await r.json();
+        if (!data || !Object.prototype.hasOwnProperty.call(data, "observation")) throw new Error("invalid data");
+        if (active) { setSnapshot(data); setProblem(""); }
+      } catch {
+        if (active) setProblem("Unable to read live data. Last displayed image is retained.");
+      } finally {
+        clearTimeout(timeout);
+        busy = false;
+        if (active) { setPending(false); setNow(Date.now()); }
+      }
+    };
+    reload();
+    const timer = setInterval(reload, 60000);
+    return () => { active = false; clearInterval(timer); controller?.abort(); };
+  }, [refreshKey]);
+  return { snapshot, pending, problem, now, refresh: () => setRefreshKey(k => k + 1) };
+}
+
+function HomePage({ today, hist, manifest, go, error, dataLoading, liveFeed }) {
+  const [selection, setSelection] = useState("live");
+  const { snapshot, pending, problem, now, refresh } = liveFeed;
+  const live = snapshot?.observation;
+  const isLive = selection === "live";
+  const age = liveAge(live?.observed_at, now);
+  const checkAge = liveAge(snapshot?.last_check_at, now);
+  const delayed = age != null && age >= 90;
+  const checkFailed = !!problem || ["failed", "older_source"].includes(snapshot?.last_check_status);
+  const checkStale = checkAge == null || checkAge >= 90;
+  const liveStatus = !live
+    ? (pending && !snapshot ? "Connecting…" : checkFailed ? "Feed unavailable" : "Awaiting first image")
+    : checkFailed ? "Feed check failed"
+    : delayed ? "Delayed source image"
+    : checkStale ? "Check overdue"
+    : "Recent source image";
+  const ageText = age == null ? "—" : age < 60 ? age + " min" : Math.floor(age / 60) + " h " + (age % 60) + " min";
+  const liveRecent = !!live && !delayed && !checkFailed && !checkStale;
+
   const [days, setDays] = useState(7);
   const archiveSamples = useMemo(() => [...manifest].filter(m => m?.date && m?.img).sort((a,b) => b.date.localeCompare(a.date)).slice(0,3), [manifest]);
   const recent = useMemo(() => [...new Map([...hist, ...(today ? [today] : [])].filter(d=>d?.date).map(d=>[d.date,d])).values()].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,3), [hist,today]);
@@ -248,9 +324,9 @@ function HomePage({ today, hist, manifest, go, error, dataLoading }) {
     const cutoff = start.toISOString().slice(0,10);
     return rows.filter(r => r.date >= cutoff);
   }, [hist, today, days]);
-  const example = selection !== "latest" ? archiveSamples.find(m => m.date === selection) : null;
-  const record = example ? { ...example, sn_calibrated: example.calibrated, eisn: example.official } : today;
-  const src = example ? example.img : today?.date ? `${API}/api/image?d=${encodeURIComponent(today.date)}` : null;
+  const example = !isLive && selection !== "latest" ? archiveSamples.find(m => m.date === selection) : null;
+  const record = isLive ? live : example ? { ...example, sn_calibrated: example.calibrated, eisn: example.official } : today;
+  const src = isLive ? (live?.jpg ? `data:image/jpeg;base64,${live.jpg}` : null) : example ? example.img : today?.date ? `${API}/api/image?d=${encodeURIComponent(today.date)}` : null;
   const todayRisk = RISK[today?.risk];
   const status = today ? "Latest observation" : dataLoading ? "Connecting…" : "No latest observation";
   return <div className="dashboard stagger">
@@ -258,27 +334,30 @@ function HomePage({ today, hist, manifest, go, error, dataLoading }) {
       <div className="hero-copy">
         <p className="kicker"><Icon name="satellite" size={17}/> SOLAR OBSERVATION & IMAGE ANALYSIS</p>
         <h1>Sunspot <span>Detection & Monitoring</span></h1>
-        <p className="lead">Explore sunspots in NASA solar imagery, compare estimated sunspot numbers and track solar activity through daily observations.</p>
+        <p className="lead">Detect sunspots in the latest available NASA imagery and compare daily research observations.</p>
         <div className="btnrow">
-          <Water className="primary-btn" onClick={() => go("today")}><Icon name="today"/> Latest detection <Icon name="arrow" size={18}/></Water>
+          <Water className="primary-btn" onClick={() => go("today")}><Icon name="today"/> View latest detection <Icon name="arrow" size={17}/></Water>
           <Water onClick={() => go("xray")}><Icon name="xray"/> Explore solar activity</Water>
         </div>
       </div>
       <aside className="hero-status observation-summary">
-        <div className="summary-head"><span className="summary-orbit"><Icon name="sun" size={28}/></span><div><b>Latest observation</b><strong>{today ? fmtDate(today.date) : status}</strong></div></div>
-        <div className="summary-meta"><span><b>Imagery</b><small>NASA SDO/HMI</small></span><span><b>Activity indicator</b><ActivityPill level={today?.risk}/></span></div>
+        <div className="summary-head"><span className="summary-orbit"><Icon name="sun" size={28}/></span><div><b>Latest HMI source time</b><strong className="live-hero-time" title={live?.observed_at ? "Helioviewer source timestamp (UTC): " + live.observed_at : undefined}>{live ? liveTime(live.observed_at) : liveStatus}</strong></div></div>
+        <div className="summary-meta"><span><b>Imagery</b><small>NASA SDO/HMI</small></span><span><b>Live feed</b><small className={liveRecent ? "live-fresh" : "live-caution"}>{liveStatus}</small></span></div>
       </aside>
     </section>
     {error && <p className="error" role="status">{error}</p>}
     <div className="dashboard-grid">
       <section className="panel source-panel">
         <PanelTitle icon="satellite">Solar observation</PanelTitle>
-        <p className="small">Choose the latest processed observation or a real example from the archive.</p>
-        <button className={"source-choice " + (selection === "latest" ? "selected" : "")} onClick={() => setSelection("latest")} type="button" aria-pressed={selection === "latest"}>
+        <p className="small">Choose a live, daily, or archived observation.</p>
+        <button className={"source-choice " + (isLive ? "selected" : "")} onClick={() => setSelection("live")} type="button" aria-pressed={isLive}>
           <span className="source-orb"><Icon name="sun" size={40}/></span>
-          <b>Latest observation</b>
-          <span className="small">{today?.date ? fmtDate(today.date) : status}</span>
-          <span className="choice-label">Daily detection <Icon name="arrow" size={16}/></span>
+          <b>Live detection</b>
+          <span className="small">{live ? liveTime(live.observed_at) : liveStatus}</span>
+          <span className="choice-label">{isLive ? "Selected observation" : "Select latest observation"}</span>
+        </button>
+        <button type="button" aria-pressed={selection === "latest"} onClick={() => setSelection("latest")} className={"live-daily-choice " + (selection === "latest" ? "selected" : "")}>
+          <Icon name="today" size={18}/><span><b>Daily research</b><small>{today?.date ? fmtDate(today.date) : status}</small></span><Icon name="arrow" size={15}/>
         </button>
         <div className="section-rule"><span>Archived examples</span></div>
         <div className="sample-list">
@@ -290,24 +369,38 @@ function HomePage({ today, hist, manifest, go, error, dataLoading }) {
         <button type="button" className="text-button" onClick={() => go("archive")}>Open archive <Icon name="arrow" size={16}/></button>
       </section>
       <section className="panel detection-panel">
-        <PanelTitle icon="today" action={<span className={"result-status " + (!record ? "unavailable" : "")}><span className={"status-dot " + (!record ? "pending" : "")}/>{record ? "Observation record" : dataLoading ? "Loading" : "Unavailable"}</span>}>Detection result</PanelTitle>
+        <PanelTitle icon="today" action={<span role="status" className={"result-status " + ((isLive ? !liveRecent : !record) ? "unavailable" : "")}><span className={"status-dot " + ((isLive ? !liveRecent : !record) ? "pending" : "")}/>{isLive ? liveStatus : record ? "Research record" : dataLoading ? "Loading" : "Unavailable"}</span>}>{isLive ? "Live detection" : example ? "Archived detection" : "Daily detection"}</PanelTitle>
         <div className="detection-content">
-          <ObservationViewer src={src} date={record?.date}/>
+          <ObservationViewer src={src} date={record?.date} timestamp={isLive ? live?.observed_at : undefined}/>
           <div className="detection-metrics">
-            <div className="metric"><span className="icon-tile"><Icon name="sun"/></span><div className="metric-data"><span>Sunspots detected</span><strong><CountUp value={record?.spots}/></strong></div></div>
-            <div className="metric"><span className="icon-tile"><Icon name="today"/></span><div className="metric-data"><span>Sunspot groups</span><strong><CountUp value={record?.groups}/></strong></div></div>
-            <div className="metric"><span className="icon-tile"><Icon name="accuracy"/></span><div className="metric-data"><span>Estimated sunspot number</span><strong><CountUp value={record?.sn_calibrated}/></strong></div></div>
+            <div className="metric"><span className="icon-tile"><Icon name="sun"/></span><div className="metric-data"><span>Sunspots detected</span><strong>{r0(record?.spots)}</strong></div></div>
+            <div className="metric"><span className="icon-tile"><Icon name="today"/></span><div className="metric-data"><span>Sunspot groups</span><strong>{r0(record?.groups)}</strong></div></div>
+            <div className="metric"><span className="icon-tile"><Icon name="accuracy"/></span><div className="metric-data"><span>{isLive ? "Spot area / analysis disk" : "Estimated sunspot number"}</span><strong>{isLive ? (live && Number.isFinite(live.area_frac) ? (100 * live.area_frac).toFixed(3) + "%" : "—") : r0(record?.sn_calibrated)}</strong></div></div>
           </div>
         </div>
         <div className="result-bottom">
-          <div className="risk-card"><h4><Icon name="xray" size={18}/> Project activity level</h4><RiskScale level={record?.risk}/></div>
-          <div className="insight-card"><h4><Icon name="archive" size={18}/> Quick insights</h4><div><span>{example ? "SILSO reference" : "SILSO estimated number"}</span><b>{r0(record?.eisn)}</b></div><div><span>M/X flares, prior 24 h</span><b>{r0(record?.mx_prev24)}</b></div><div><span>Observation date</span><b>{fmtDate(record?.date)}</b></div></div>
+          {isLive ? <>
+            <div className="risk-card live-feed-card"><h4><Icon name="clock" size={18}/> Image freshness</h4>
+              <strong className={liveRecent ? "live-fresh" : "live-caution"}>{ageText}</strong>
+              <span className="small">{checkFailed ? "Check failed; retained data shown if available." : "Age of selected source image"}</span>
+              <button type="button" className="text-button live-refresh" title="Read the latest saved record; does not trigger a new satellite download" onClick={refresh} disabled={pending}><Icon name="reset" size={16}/>{pending ? "Checking…" : "Refresh display"}</button>
+            </div>
+            <div className="insight-card live-insights"><h4><Icon name="archive" size={18}/> Observation details</h4>
+              <div><span>Last source check</span><b>{liveTime(snapshot?.last_check_at)}</b></div>
+              <div><span>Processed</span><b>{liveTime(live?.processed_at)}</b></div>
+              <div><span>Collection interval</span><b>~30 min</b></div>
+            </div>
+          </> : <>
+            <div className="risk-card"><h4><Icon name="xray" size={18}/> Project activity level</h4><RiskScale level={record?.risk}/></div>
+            <div className="insight-card"><h4><Icon name="archive" size={18}/> Quick insights</h4><div><span>{example ? "SILSO reference" : "SILSO estimated number"}</span><b>{r0(record?.eisn)}</b></div><div><span>M/X flares, prior 24 h</span><b>{r0(record?.mx_prev24)}</b></div><div><span>Observation date</span><b>{fmtDate(record?.date)}</b></div></div>
+          </>}
         </div>
+        {isLive && problem && <p className="small live-error" role="status">{problem}</p>}
       </section>
       <aside className="dashboard-side">
         <section className="panel analytics-panel">
           <PanelTitle icon="accuracy" action={<select className="range-select" aria-label="Chart period" value={days} onChange={e => setDays(Number(e.target.value))}><option value={7}>Last 7 days</option><option value={30}>Last 30 days</option><option value={90}>Last 90 days</option></select>}>Solar activity analytics</PanelTitle>
-          <p className="small chart-label">Detected sunspot count · observed days only</p>
+          <p className="small chart-label">Daily detected count · standardized observations</p>
           <div className="dashboard-chart">
           {chartData.length ? <ResponsiveContainer width="100%" height="100%">
             <AreaChart data={chartData} margin={{top:12,right:8,bottom:0,left:-20}}>
@@ -322,7 +415,7 @@ function HomePage({ today, hist, manifest, go, error, dataLoading }) {
           </div>
         </section>
         <section className="panel recent-panel">
-          <PanelTitle icon="clock" action={<button className="text-button" type="button" onClick={() => go("archive")}>View archive <Icon name="arrow" size={15}/></button>}>Recent observations</PanelTitle>
+          <PanelTitle icon="clock" action={<button className="text-button" type="button" onClick={() => go("archive")}>View archive <Icon name="arrow" size={15}/></button>}>Daily observations</PanelTitle>
           {recent.length ? <div className="recent-list">{recent.map(row => <div key={row.date} className="recent-row">
             <SunImage src={`${API}/api/image?d=${encodeURIComponent(row.date)}`} alt="Solar observation"/>
             <div className="recent-detail"><b>{fmtDate(row.date)}</b><small>{r0(row.spots)} sunspots</small></div>
@@ -332,13 +425,13 @@ function HomePage({ today, hist, manifest, go, error, dataLoading }) {
       </aside>
     </div>
     <section className="daily-strip">
-      <div><Icon name="sun" size={30}/><span><small>Latest observation</small><b>{fmtDate(today?.date)}</b></span></div>
-      <div><Icon name="today" size={25}/><span><small>Sunspot count</small><b><CountUp value={today?.spots}/></b></span></div>
+      <div><Icon name="sun" size={30}/><span><small>Latest daily research</small><b>{fmtDate(today?.date)}</b></span></div>
+      <div><Icon name="today" size={25}/><span><small>Daily sunspot count</small><b><CountUp value={today?.spots}/></b></span></div>
       <div><Icon name="accuracy" size={25}/><span><small>Estimated sunspot number</small><b>{r0(today?.sn_calibrated)}</b></span></div>
-      <div><Icon name="xray" size={25}/><span><small>Project activity level</small><b className="risk-pill" style={{color: ({low:"#8aee89",medium:"#ffd474",high:"#ff8a84"})[today?.risk] || "#f7e5cc"}}>{todayRisk?.label || "—"}</b></span></div>
-      <Water className="strip-button" onClick={() => go("today")}>View latest detection <Icon name="arrow" size={18}/></Water>
+      <div><Icon name="xray" size={25}/><span><small>Daily activity level</small><b className="risk-pill" style={{color: ({low:"#8aee89",medium:"#ffd474",high:"#ff8a84"})[today?.risk] || "#f7e5cc"}}>{todayRisk?.label || "—"}</b></span></div>
+      <Water className="strip-button" onClick={() => go("today?mode=daily")}>View daily report <Icon name="arrow" size={18}/></Water>
     </section>
-    <p className="dashboard-note">Student research project · Experimental activity indicator, not an official flare forecast. <button type="button" className="text-button" onClick={() => go("about")}>About the data <Icon name="arrow" size={14}/></button></p>
+    <p className="dashboard-note">Near-real-time imagery depends on source availability. Daily activity indicator is experimental, not an official flare forecast. <button type="button" className="text-button" onClick={() => go("about")}>About the data <Icon name="arrow" size={14}/></button></p>
   </div>;
 }
 
@@ -358,7 +451,7 @@ function PurposePage({ val, go }) {
       <div>
         <PanelTitle icon="sun">The science behind the project</PanelTitle>
         <p className="lead">Sunspots are relatively cool, dark regions on the Sun’s visible surface, associated with concentrated magnetic fields. They help scientists track solar activity and identify magnetically active regions, where flares and other eruptions may occur.</p>
-        <p className="small">This project uses automated image processing to detect and group visible sunspots in daily observations. The output is compared with the international sunspot number, alongside recent flare activity.</p>
+        <p className="small">This project uses automated image processing to detect and group visible sunspots in the latest available intraday images and standardized daily observations. The output is compared with the international sunspot number, alongside recent flare activity.</p>
         <SourceLink href={SOURCES.nasa}>NASA: Understanding sunspots</SourceLink>
       </div>
       <div className="purpose-objective">
@@ -377,7 +470,7 @@ function PurposePage({ val, go }) {
     <section className="panel">
       <PanelTitle icon="archive">From observation to insight</PanelTitle>
       <Workflow items={[
-        ["satellite","Acquire","Retrieve a daily NASA SDO/HMI image."],
+        ["satellite","Acquire","Retrieve recent and standardized daily NASA SDO/HMI images."],
         ["today","Detect","Locate and group dark sunspots with OpenCV."],
         ["accuracy","Calibrate","Estimate the international-scale sunspot number."],
         ["xray","Monitor","Combine observations and prior flare records into an activity category."],
@@ -388,7 +481,7 @@ function PurposePage({ val, go }) {
         <li>Students and educators exploring solar physics.</li><li>Amateur astronomers examining daily imagery.</li><li>Developers studying automated scientific data pipelines.</li>
       </ul></section>
       <section className="panel"><PanelTitle icon="accuracy">How it was evaluated</PanelTitle>
-        <p>{stats.test_days != null && stats.correlation != null ? <>The reported validation covers <strong>{stats.test_days} test days</strong>, with a correlation of <strong>{Number(stats.correlation).toFixed(2)}</strong> against the reference sunspot number.</> : "The analytics page displays validation statistics when the backend provides them."}</p>
+        <p>{stats.test_days != null && stats.correlation != null ? <>The calibrated OpenCV sunspot-number evaluation covers <strong>{stats.test_days} test days</strong>, with a correlation of <strong>{Number(stats.correlation).toFixed(2)}</strong> against the reference sunspot number.</> : "The analytics page displays validation statistics when the backend provides them."}</p>
         <Water onClick={() => go("accuracy")}>Review validation <Icon name="arrow" size={17}/></Water>
       </section>
     </div>
@@ -396,16 +489,16 @@ function PurposePage({ val, go }) {
   </div>;
 }
 
-function TodayPage({ today, R }) {
+function DailyReport({ today, R }) {
   const date = today?.date;
   const src = date ? `${API}/api/image?d=${encodeURIComponent(date)}` : null;
   const sameDayRef = today?.eisn;
   return <div className="stagger secondary-page">
-    <PageHeading icon="today" title="Latest solar detection" aside={<ActivityPill level={today?.risk}/>}> {date ? `Observation: ${fmtDate(date)} · NASA SDO/HMI` : "The latest processed observation is not currently available."}</PageHeading>
+    <PageHeading icon="today" title="Standardized daily report" aside={<ActivityPill level={today?.risk}/>}> {date ? `Daily observation: ${fmtDate(date)} · nominal 17:30 IST (12:00 UTC) · NASA SDO/HMI` : "The latest processed observation is not currently available."}</PageHeading>
     <div className="detail-detection">
       <section className="panel observation-detail">
         <PanelTitle icon="today">Detected sunspots</PanelTitle>
-        <ObservationViewer src={src} date={date}/>
+        <ObservationViewer src={src} date={date} timestamp={today?.source_observed_at}/>
         <p className="small">Yellow boxes indicate candidate sunspots identified by the automated detector. The grayscale image is the observation used for detection.</p>
       </section>
       <div className="detection-detail-side">
@@ -428,28 +521,97 @@ function TodayPage({ today, R }) {
   </div>;
 }
 
-function XrayPage({ flares }) {
+function TodayPage({ today, R, liveFeed, mode, go }) {
+  const {snapshot, pending, problem, now, refresh} = liveFeed;
+  const live = snapshot?.observation;
+  const daily = mode === "daily";
+  const age = liveAge(live?.observed_at, now);
+  const checkedAge = liveAge(snapshot?.last_check_at, now);
+  const freshness = age == null ? "No image available" : age >= 90 ? "Delayed source image" : "Recent source image";
+  const checkStatus = problem || snapshot?.last_check_status === "failed" ? "Source check failed" : checkedAge == null || checkedAge >= 90 ? "Source check overdue" : snapshot?.last_check_status === "older_source" ? "Older source rejected" : "Source check completed";
+  return <>
+    <div className="tabs observation-tabs" aria-label="Observation mode">
+      <Water active={!daily} onClick={() => go("today")}>Latest observation</Water>
+      <Water active={daily} onClick={() => go("today?mode=daily")}>Daily research report</Water>
+    </div>
+    {daily ? <DailyReport today={today} R={R}/> : <div className="stagger secondary-page">
+      <PageHeading icon="today" title="Latest solar detection" aside={<Water onClick={refresh}><Icon name="reset" size={17}/>{pending ? "Checking…" : "Refresh display"}</Water>}>{fullLiveTime(live?.observed_at)} · NASA SDO/HMI · {freshness}</PageHeading>
+      {problem && <p className="error" role="status">{problem}</p>}
+      <div className="detail-detection">
+        <section className="panel observation-detail">
+          <PanelTitle icon="today">Detected sunspots</PanelTitle>
+          <ObservationViewer src={imageForLive(live)} timestamp={live?.observed_at}/>
+          <p className="small">Yellow boxes mark candidate sunspots identified by the OpenCV detector.</p>
+        </section>
+        <div className="detection-detail-side">
+          <div className="scientific-grid">
+            <MetricCard icon="sun" label="Detected sunspots" value={r0(live?.spots)}/>
+            <MetricCard icon="archive" label="Detected groups" value={r0(live?.groups)}/>
+            <MetricCard icon="accuracy" label="Spot area / analysis disk" value={areaText(live)}/>
+            <MetricCard icon="clock" label="Image age" value={age == null ? "—" : age >= 60 ? Math.floor(age/60) + " h " + age%60 + " m" : age + " min"}/>
+          </div>
+          <section className="panel detection-context">
+            <PanelTitle icon="clock">Observation details</PanelTitle>
+            <div className="context-row"><span>Source check</span><strong>{checkStatus}</strong></div>
+            <div className="context-row"><span>Last checked</span><strong>{fullLiveTime(snapshot?.last_check_at)}</strong></div>
+            <div className="context-row"><span>Processed</span><strong>{fullLiveTime(live?.processed_at)}</strong></div>
+            <div className="context-row"><span>Latest daily report</span><strong>{fmtDate(today?.date)}</strong></div>
+            <Water onClick={() => go("today?mode=daily")}>Open daily report <Icon name="arrow" size={17}/></Water>
+          </section>
+        </div>
+      </div>
+      <InfoNote>Latest available source imagery is monitored separately from the standardized daily research series. Daily calibration and activity categories are shown only with their corresponding daily observations.</InfoNote>
+    </div>}
+  </>;
+}
+
+function XrayPage() {
   const [range, setRange] = useState("today");
   const [xray, setXray] = useState([]);
+  const [flareFeed, setFlareFeed] = useState(null);
+  const [fluxChecked, setFluxChecked] = useState(null);
   const [err, setErr] = useState("");
+  const [flareErr, setFlareErr] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
+  useEffect(()=>{setXray([]);setFluxChecked(null);},[range]);
   useEffect(() => {
+    let active = true, busy = false, controller;
     setErr("");
-    setXray([]);
-    const controller = new AbortController();
-    fetch(`${API}/api/xray?range=${range}`, { signal: controller.signal })
-      .then((r) => { if (!r.ok) throw new Error("x-ray"); return r.json(); })
-      .then(v => setXray(Array.isArray(v) ? v : []))
-      .catch(e => { if (e.name !== "AbortError") { setXray([]); setErr("X-ray data could not be loaded right now."); } });
-    return () => controller.abort();
-  }, [range]);
-  const tick = (t) => (range === "3d" || range === "7d" ? String(t).slice(5, 10) + " " + String(t).slice(11, 16) : String(t).slice(11, 16));
+    const reload = async () => {
+      if (busy) return;
+      busy = true;
+      controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 25000);
+      const get = async path => {
+        const r = await fetch(API + path, {signal: controller.signal, cache:"no-store"});
+        if (!r.ok) throw Error(path);
+        return r.json();
+      };
+      await Promise.allSettled([
+        get(`/api/xray?range=${range}`).then(v => {
+          if (!Array.isArray(v)) throw Error("Invalid readings");
+          if (active) {setXray(v); setFluxChecked(new Date().toISOString()); setErr("");}
+        }).catch(() => {if (active) setErr("X-ray refresh failed. Last displayed readings retained if available.");}),
+        get("/api/flares/recent").then(v => {
+          if (!Array.isArray(v?.rows)) throw Error("Invalid flare feed");
+          if (active) {setFlareFeed(v); setFlareErr("");}
+        }).catch(() => {if (active) setFlareErr("Flare refresh failed. Last displayed records retained if available.");})
+      ]);
+      clearTimeout(timeout); busy = false;
+    };
+    reload();
+    const timer = setInterval(reload, 300000);
+    return () => {active = false; clearInterval(timer); controller?.abort();};
+  }, [range, refreshKey]);
+  const flares = flareFeed?.rows || [];
+  const tick = t => fullLiveTime(t).replace(/ [0-9]{4},? /, " ").replace(/:[0-9]{2} IST$/, "");
   const validFlux = xray.map(row => ({...row, flux: Number(row.flux) > 0 && Number.isFinite(Number(row.flux)) ? Number(row.flux) : null}));
   const bounds = validFlux.reduce(([min,max],row) => row.flux != null ? [Math.min(min,row.flux),Math.max(max,row.flux)] : [min,max], [1e-9,1e-3]);
   const fluxMin = Math.pow(10, Math.floor(Math.log10(bounds[0])));
   const fluxMax = Math.pow(10, Math.ceil(Math.log10(bounds[1])));
   return (
     <div className="stagger secondary-page">
-      <PageHeading icon="xray" title="Solar X-ray flux">NOAA GOES satellite measurements. Flare classes A, B, C, M and X represent increasing soft X-ray peak flux.</PageHeading>
+      <PageHeading icon="xray" title="Solar X-ray flux" aside={<Water onClick={() => setRefreshKey(k=>k+1)}><Icon name="reset" size={17}/>Refresh feeds</Water>}>NOAA GOES satellite measurements. Flare classes A, B, C, M and X represent increasing soft X-ray peak flux.</PageHeading>
       <div className="tabs">
         {[["today", "Today"], ["1d", "Last 1 day"], ["3d", "Last 3 days"], ["7d", "Last 7 days"]].map(([k, name]) => (
           <Water key={k} active={range === k} onClick={() => setRange(k)}>{name}</Water>
@@ -459,7 +621,8 @@ function XrayPage({ flares }) {
       <div className="split32">
         <section className="panel">
           <PanelTitle icon="xray">X-ray flux over time</PanelTitle>
-          <p className="chart-description">Soft X-ray flux (W/m²) · logarithmic scale · UTC · <SourceLink href={SOURCES.flux}>NOAA GOES</SourceLink></p>
+          <p className="chart-description">Soft X-ray flux (W/m²) · logarithmic scale · IST · <SourceLink href={SOURCES.flux}>NOAA GOES</SourceLink></p>
+          <p className="small feed-status">Latest measurement: <strong>{fullLiveTime(xray.at(-1)?.t)}</strong> · Display checked: {fullLiveTime(fluxChecked)}</p>
           {!validFlux.some(row => row.flux != null) ? <div className="empty-state chart-empty">No X-ray flux measurements available.</div> : <ResponsiveContainer className="detail-chart" width="100%" height={325}>
             <LineChart data={validFlux}>
               <ReferenceArea y1={fluxMin} y2={1e-6} fill="#35d07f" fillOpacity={0.14} />
@@ -470,7 +633,7 @@ function XrayPage({ flares }) {
               <XAxis dataKey="t" tickFormatter={tick} minTickGap={50} stroke={AXIS} tick={{ fill: AXIS }} />
               <YAxis scale="log" domain={[fluxMin, fluxMax]} allowDataOverflow ticks={[1e-8, 1e-7, 1e-6, 1e-5, 1e-4]}
                      tickFormatter={(v) => CLASS_TICKS[String(Math.round(Math.log10(v)))] || ""} stroke={AXIS} tick={{ fill: AXIS }} />
-              <Tooltip contentStyle={TIP} labelFormatter={(t) => String(t).replace("T", " ").replace("Z", " UTC")}
+              <Tooltip contentStyle={TIP} labelFormatter={fullLiveTime}
                        formatter={(v) => [Number(v).toExponential(2) + " W/m²", "X-ray flux"]} />
               <Line dataKey="flux" dot={false} stroke="var(--c-xray)" strokeWidth={1.8} isAnimationActive={false} />
             </LineChart>
@@ -484,12 +647,14 @@ function XrayPage({ flares }) {
         </section>
         <section className="panel">
           <PanelTitle icon="clock">Recent reported flares</PanelTitle>
+          <p className="small feed-status">{flareFeed?.status === "ok" ? "NOAA feed checked: " + fullLiveTime(flareFeed.checked_at) : flareFeed ? "NOAA unavailable · saved records shown" : "Checking NOAA feed…"}</p>
+          {flareErr && <p className="small live-error">{flareErr}</p>}
           <table>
-            <thead><tr><th>Start (UTC)</th><th>Class</th></tr></thead>
+            <thead><tr><th>Start (IST)</th><th>Class</th></tr></thead>
             <tbody>
-              {!flares.length && <tr><td colSpan={2}>No flare records available.</td></tr>}
+              {!flares.length && <tr><td colSpan={2}>{flareFeed?.status === "ok" ? "No reported events in the feed." : "No flare records available."}</td></tr>}
               {flares.slice(0, 7).map((f, i) => (
-                <tr key={i}><td>{String(f.begin_time).replace("T", " ").replace("Z", "").slice(0, 16)}</td><td>{f.max_class}</td></tr>
+                <tr key={i}><td>{fullLiveTime(f.begin_time)}</td><td>{f.max_class}</td></tr>
               ))}
             </tbody>
           </table>
@@ -539,37 +704,80 @@ function RiskPage({ manifest }) {
   </div>;
 }
 
-function ArchivePage({ manifest }) {
-  const [pos, setPos] = useState(0);
+function ArchivePage({ manifest, archive, liveFeed }) {
+  const [selected, setSelected] = useState("current");
   const [playing, setPlaying] = useState(false);
+  const live = liveFeed.snapshot?.observation;
+  const rows = useMemo(() => {
+    const daily = archive.map(r => {
+      const alt = !r.has_image && r.reprocessed_observation;
+      if (alt) return {
+        ...alt, date:r.date, key:"daily-"+r.date, kind:"Reprocessed observation",
+        img:`${API}/api/archive/reprocessed-image?d=${encodeURIComponent(r.date)}`,
+        timestamp:alt.source_observed_at, original:r, reprocessed:true
+      };
+      return {...r, key:"daily-"+r.date, kind:"Daily research", img:r.has_image ? `${API}/api/image?d=${encodeURIComponent(r.date)}` : null, calibrated:r.sn_calibrated, official:r.eisn, timestamp:r.source_observed_at};
+    });
+    const dailyDates = new Set(daily.map(r=>r.date));
+    const old = manifest.filter(r=>r.date && !dailyDates.has(r.date)).map(r=>({...r, key:"sample-"+r.date, kind:"Historical research"}));
+    return [...old,...daily].sort((a,b)=>a.date.localeCompare(b.date));
+  }, [manifest, archive]);
+  const current = live ? {...live, key:"current", kind:"Latest observation", img:imageForLive(live), timestamp:live.observed_at} : null;
+  const list = [...rows, {key:"current", kind:"Latest observation"}];
+  const pos = Math.max(0,list.findIndex(r=>r.key===selected));
+  const isLive = selected === "current";
+  const cur = isLive ? current : rows.find(r=>r.key===selected);
   useEffect(() => {
-    if (!playing || manifest.length === 0) return;
-    const id = setInterval(() => setPos((p) => (p + 1) % manifest.length), 1000);
-    return () => clearInterval(id);
-  }, [playing, manifest.length]);
-  const cur = manifest.length ? manifest[Math.min(pos, manifest.length-1)] : null;
+    if (!playing || !rows.length) return;
+    const id = setInterval(()=>setSelected(key => {
+      const i = rows.findIndex(r => r.key===key);
+      return rows[(i+1)%rows.length].key;
+    }),1000);
+    return ()=>clearInterval(id);
+  },[playing, rows]);
+  const pick = key=>{setPlaying(false);setSelected(key);};
   return <div className="stagger secondary-page">
-    <PageHeading icon="archive" title="Solar observation archive" aside={<span className="archive-count">{manifest.length} stored observations</span>}>Browse processed historical images. Select a date or play the sequence to compare the project’s activity classifications.</PageHeading>
-    {cur ? <div className="detail-detection">
-      <section className="panel observation-detail"><PanelTitle icon="today">Archived observation</PanelTitle><ObservationViewer src={cur.img} date={cur.date}/><p className="small">Recorded date: {fmtDate(cur.date)}</p></section>
+    <PageHeading icon="archive" title="Solar observation archive" aside={<span className="archive-count">{rows.length} historical dates</span>}>View the latest observation or explore date-specific daily and historical results.</PageHeading>
+    <div className="tabs"><Water active={isLive} onClick={()=>pick("current")}>Latest observation</Water><Water active={!isLive} onClick={()=>pick(rows.at(-1)?.key || "current")}>Historical archive</Water></div>
+    <div className="detail-detection">
+      <section className="panel observation-detail">
+        <PanelTitle icon="today">{cur?.kind || "Latest observation"}</PanelTitle>
+        <ObservationViewer src={cur?.img} date={cur?.date} timestamp={cur?.timestamp}/>
+        <p className="small">{cur?.timestamp ? fullLiveTime(cur.timestamp) : cur?.date ? fmtDate(cur.date) : "No observation available yet."}{cur && !cur.img ? " · Image was not saved for this record." : ""}</p>
+        {cur?.reprocessed && <p className="small">Reprocessed HMI image with its own measurements. The original daily picture could not be recovered; this is a separate observation, not a replacement for the stored daily result.</p>}
+        {cur?.image_recovery && <p className="small">Recovered image · Detector measurements match the saved daily record. {cur.image_recovery.method === "local_raw" ? "Reprocessed from a local file; exact source time not recorded." : cur.image_recovery.source_identity_verified ? "Original source ID and time verified." : "Reprocessed from HMI at " + fullLiveTime(cur.image_recovery.source_observed_at) + "; exact original source identity not recorded."}</p>}
+      </section>
       <div className="detection-detail-side">
         <section className="panel archive-control">
           <PanelTitle icon="clock">Observation timeline</PanelTitle>
-          <div className="archive-header"><div><small>Selected date</small><h3>{fmtDate(cur.date)}</h3></div><ActivityPill level={cur.risk}/></div>
-          <div className="controls"><Water className="primary-btn" active={playing} onClick={() => setPlaying(p=>!p)}>{playing ? "Pause" : "Play"}</Water><input aria-label="Archive observation" type="range" min="0" max={manifest.length-1} value={pos} onChange={e=>{setPlaying(false);setPos(Number(e.target.value));}}/></div>
-          <div className="timeline-caption"><span>Observation {pos+1} of {manifest.length}</span><span>Click a date marker</span></div>
-          <div className="strip archive-strip">{manifest.map((m,i) => <button key={m.date} type="button" title={fmtDate(m.date)+" · "+m.risk} aria-label={fmtDate(m.date)+" "+m.risk} className={i===pos?"on":""} aria-pressed={i===pos} style={{background:RISK[m.risk]?.color || "var(--mut)"}} onClick={()=>{setPlaying(false);setPos(i);}}/>)}</div>
-          <div className="archive-legend">{Object.keys(RISK).map(k=><ActivityPill key={k} level={k}/>)}</div>
+          <div className="archive-header"><div><small>{cur?.kind || "Latest observation"}</small><h3>{cur?.timestamp ? fullLiveTime(cur.timestamp) : fmtDate(cur?.date)}</h3></div>{!isLive && !cur?.reprocessed && <ActivityPill level={cur?.risk}/>}</div>
+          <label className="small" htmlFor="archive-select">Select observation</label>
+          <select id="archive-select" className="range-select archive-select" value={selected} onChange={e=>pick(e.target.value)}>
+            <option value="current">Latest available observation</option>
+            {[...rows].reverse().map(r=><option key={r.key} value={r.key}>{fmtDate(r.date)} · {r.kind}{!r.img ? " (image unavailable)" : ""}</option>)}
+          </select>
+          {!!rows.length && <>
+          <div className="controls"><Water className="primary-btn" active={playing} onClick={()=>{if (!playing && isLive) setSelected(rows[0].key);setPlaying(v=>!v);}}>{playing?"Pause":"Play history"}</Water><input aria-label="Archive observation" type="range" min="0" max={list.length-1} value={pos} onChange={e=>pick(list[Number(e.target.value)].key)}/></div>
+          <div className="timeline-caption"><span>{isLive?"Latest source":`Record ${pos+1} of ${rows.length}`}</span><span>Choose a date</span></div>
+          <div className="strip archive-strip">{list.map(r=><button key={r.key} type="button" title={r.key==="current"?"Latest observation":fmtDate(r.date)+" · "+r.kind} aria-label={r.key==="current"?"Latest observation":fmtDate(r.date)} className={r.key===selected?"on":""} aria-pressed={r.key===selected} style={{background:r.key==="current"?"var(--accent)":RISK[r.risk]?.color || "var(--mut)"}} onClick={()=>pick(r.key)}/>)}</div>
+          </>}
         </section>
         <div className="scientific-grid">
-          <MetricCard icon="sun" label="Detected sunspots" value={r0(cur.spots)}/>
-          <MetricCard icon="archive" label="Detected groups" value={r0(cur.groups)}/>
-          <MetricCard icon="accuracy" label="Estimated sunspot number" value={r0(cur.calibrated)}/>
-          <MetricCard icon="accuracy" label="SILSO reference" value={r0(cur.official)}/>
+          <MetricCard icon="sun" label="Detected sunspots" value={r0(cur?.spots)}/>
+          <MetricCard icon="archive" label="Detected groups" value={r0(cur?.groups)}/>
+          {isLive || cur?.reprocessed ? <MetricCard icon="accuracy" label="Spot area / analysis disk" value={areaText(cur)}/> : <>
+          <MetricCard icon="accuracy" label="Estimated sunspot number" value={r0(cur?.calibrated)}/>
+          <MetricCard icon="accuracy" label="SILSO reference" value={r0(cur?.official)}/></>}
         </div>
+        {cur?.reprocessed && <section className="panel">
+          <PanelTitle icon="archive">Original daily research (unchanged)</PanelTitle>
+          <p className="small">Recorded spots: <strong>{r0(cur.original?.spots)}</strong> · Groups: <strong>{r0(cur.original?.groups)}</strong> · Estimated sunspot number: <strong>{r0(cur.original?.sn_calibrated)}</strong></p>
+          <p className="small">Original activity classification: <ActivityPill level={cur.original?.risk}/></p>
+          <p className="small">These values belong to the original daily analysis, not the reprocessed image above. Analytics continue to use the original daily series.</p>
+        </section>}
       </div>
-    </div> : <section className="panel empty-state chart-empty">No archive observations are available.</section>}
-    <InfoNote>The archive contains the selected dates supplied by this project, not a complete daily record. Activity categories are project-defined.</InfoNote>
+    </div>
+    <InfoNote>Latest observation follows the current source feed. Historical daily reports retain their own counts, dates and images. When the original image is unavailable, a separately labelled reprocessed observation may be shown with its own detector measurements.</InfoNote>
   </div>;
 }
 
@@ -578,16 +786,16 @@ function AccuracyPage({ val, hist }) {
   const s = val.stats || {};
   return (
     <div className="stagger secondary-page">
-      <PageHeading icon="accuracy" title="Model validation & analytics">Compare calibrated estimates with the SILSO reference and examine their statistical agreement.</PageHeading>
+      <PageHeading icon="accuracy" title="Model validation & analytics">Compare calibrated OpenCV estimates with the SILSO reference and examine their statistical agreement.</PageHeading>
       <div className="validation-grid">
-        <MetricCard icon="clock" label="Reported test days" value={r0(s.test_days)} note="Held-out evaluation period"/>
+        <MetricCard icon="clock" label="Sunspot-number test days" value={r0(s.test_days)} note="Held-out evaluation period"/>
         <MetricCard icon="accuracy" label="Correlation coefficient" value={s.correlation != null ? Number(s.correlation).toFixed(2) : "—"} note="Measures association, not percent accuracy"/>
         <MetricCard icon="today" label="Mean absolute error" value={r0(s.mean_abs_error)} note="Average absolute difference in sunspot-number units"/>
       </div>
       <div className="split32">
         <section className="panel">
           <PanelTitle icon="accuracy">Historical validation</PanelTitle>
-          <p className="chart-description">Reported test observations · sunspot number</p>
+          <p className="chart-description">Calibrated OpenCV estimates · held-out daily observations</p>
           <ResponsiveContainer width="100%" height={310}>
             <LineChart data={test}>
               <CartesianGrid stroke={GRID} />
@@ -626,18 +834,18 @@ function AboutPage() {
     <section className="panel">
       <PanelTitle icon="archive">System architecture</PanelTitle>
       <Workflow items={[
-        ["satellite","Data acquisition","Daily SDO/HMI image via Helioviewer and recent flare records."],
+        ["satellite","Data acquisition","Latest available and standardized daily SDO/HMI images, with NOAA flare records."],
         ["today","Image processing","OpenCV detects and groups candidate sunspots."],
         ["accuracy","Analysis","Calibrate the count and assign an activity category."],
         ["archive","Storage & API","MongoDB Atlas stores results; Flask serves them to React."],
       ]}/>
-      <p className="small">The documented pipeline uses GitHub Actions for scheduled execution, linear calibration to estimate the sunspot number and logistic regression for the activity indicator. OpenCV is used for daily detection; YOLOv8 was evaluated as an alternative detector.</p>
+      <p className="small">The documented pipeline uses GitHub Actions for scheduled execution, linear calibration to estimate the sunspot number and logistic regression for the activity indicator. OpenCV currently provides the latest and daily detections. YOLOv8 is a separately evaluated research model; detector-specific metrics must be reported separately.</p>
     </section>
     <div className="split2">
-      <section className="panel"><PanelTitle icon="risk">Research limitations</PanelTitle><ul className="tips">
+      <section className="panel"><PanelTitle icon="risk">Methodology & data quality</PanelTitle><ul className="tips">
         <li>Image resolution, contrast and grouping errors can affect detections, especially for very small spots.</li>
         <li>The calculated sunspot number is an estimate, not a replacement for SILSO’s reference record.</li>
-        <li>Only 13 test days were reported in the high category, limiting conclusions about that group.</li>
+        <li>High-activity results should be interpreted in light of the smaller high-category evaluation sample (13 days reported).</li>
         <li>The derived activity category is not a validated operational forecast or an official space-weather warning.</li>
       </ul></section>
       <section className="panel"><PanelTitle icon="today">Technology stack</PanelTitle><div className="tech-tags">{["Python","OpenCV","scikit-learn","Flask","React","Recharts","MongoDB Atlas","GitHub Actions","PyTorch / YOLOv8 (evaluated)"].map(name=><span key={name}>{name}</span>)}</div><p className="small">The interface reads the existing API; the scientific processing stays in the backend.</p></section>
@@ -654,32 +862,17 @@ function AboutPage() {
   </div>;
 }
 
-function Pager({ idx, go }) {
-  const prev = PAGES[idx - 1];
-  const next = PAGES[idx + 1];
-  return (
-    <footer className="pager">
-      <div className="pager-side">{prev && <Water onClick={() => go(prev.id)}>← {prev.label}</Water>}</div>
-      <div className="dots">
-        {PAGES.map((p, i) => (
-          <button key={p.id} className={"dot" + (i === idx ? " on" : "")} title={p.label} aria-label={p.label} onClick={() => go(p.id)} />
-        ))}
-      </div>
-      <div className="pager-side right">{next && <Water onClick={() => go(next.id)}>{next.label} →</Water>}</div>
-    </footer>
-  );
-}
-
 /* ---------- app ---------- */
 
 export default function App() {
-  const [page, go] = usePage();
+  const [page, go, mode] = usePage();
+  const liveFeed = useLiveObservation();
   const [theme, toggleTheme] = useTheme();
   const [flash, setFlash] = useState(0);
   const [today, setToday] = useState(null);
   const [hist, setHist] = useState([]);
   const [val, setVal] = useState({ rows: [], stats: {} });
-  const [flares, setFlares] = useState([]);
+  const [archive, setArchive] = useState([]);
   const [manifest, setManifest] = useState([]);
   const [error, setError] = useState("");
   const [dataLoading, setDataLoading] = useState(true);
@@ -695,29 +888,39 @@ export default function App() {
       ["/api/today", v => setToday(v?.date ? v : null)],
       ["/api/history?days=120", v => setHist(Array.isArray(v) ? v : [])],
       ["/api/validation", v => setVal({ rows: Array.isArray(v?.rows) ? v.rows : [], stats: v?.stats || {} })],
-      ["/api/flares", v => setFlares(Array.isArray(v) ? v : [])],
+      ["/api/archive", v => setArchive(Array.isArray(v) ? v : [])],
     ];
-    Promise.allSettled(requests.map(([path, assign]) => get(path).then(assign)))
-      .then(results => {
-        if (results.some(result => result.status === "rejected")) setError("Some solar data could not be loaded. Check your Flask server and try reloading.");
+    let active = true;
+    let busy = false;
+    const loadResearch = async () => {
+      if (busy) return;
+      busy = true;
+      const results = await Promise.allSettled(requests.map(([path, assign]) => get(path).then(v => { if (active) assign(v); })));
+      if (active) {
+        setError(results.some(result => result.status === "rejected") ? "Some daily research data could not be loaded. Existing records are retained when available." : "");
         setDataLoading(false);
-      });
+      }
+      busy = false;
+    };
+    loadResearch();
+    const researchTimer = setInterval(loadResearch, 300000);
     fetch("/sun/manifest.json").then(r => {
       if (!r.ok) throw new Error("manifest");
       return r.json();
-    }).then(v => setManifest(Array.isArray(v) ? v : [])).catch(() => {});
+    }).then(v => { if (active) setManifest(Array.isArray(v) ? v : []); }).catch(() => {});
+    return () => { active = false; clearInterval(researchTimer); };
   }, []);
 
   const R = today && RISK[today.risk] ? RISK[today.risk] : null;
-  const idx = PAGES.findIndex((p) => p.id === page);
+
 
   let view;
-  if (page === "home") view = <HomePage today={today} hist={hist} manifest={manifest} go={go} error={error} dataLoading={dataLoading} />;
+  if (page === "home") view = <HomePage today={today} hist={hist} manifest={manifest} go={go} error={error} dataLoading={dataLoading} liveFeed={liveFeed} />;
   else if (page === "purpose") view = <PurposePage val={val} go={go} />;
-  else if (page === "today") view = <TodayPage today={today} R={R} />;
-  else if (page === "xray") view = <XrayPage flares={flares} />;
+  else if (page === "today") view = <TodayPage today={today} R={R} liveFeed={liveFeed} mode={mode} go={go} />;
+  else if (page === "xray") view = <XrayPage />;
   else if (page === "risk") view = <RiskPage manifest={manifest} />;
-  else if (page === "archive") view = <ArchivePage manifest={manifest} />;
+  else if (page === "archive") view = <ArchivePage manifest={manifest} archive={archive} liveFeed={liveFeed} />;
   else if (page === "accuracy") view = <AccuracyPage val={val} hist={hist} />;
   else view = <AboutPage />;
 
@@ -734,7 +937,6 @@ export default function App() {
       <main className="stage">
         <div key={page} className={"pagewrap " + (page === "home" ? "dashboard-wrap" : "detail-wrap")}>{page !== "home" && error && <p className="error" role="status">{error}</p>}{view}</div>
       </main>
-      {page !== "home" && <Pager idx={idx} go={go} />}
       <div key={flash} className={"flash" + (flash ? " go" : "")} aria-hidden="true" />
     </div>
   );
